@@ -165,6 +165,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val toastServerJobs = HashMap<Long, String>()
     private val retryActions = HashMap<Long, () -> Unit>()
     private val playlistRows = HashMap<Long, List<Long>>()
+
+    /** Finished files the server still holds after saving them failed, by what was asked for. */
+    private val keptJobs = HashMap<String, String>()
     var queueUnread by mutableStateOf(false)
         private set
 
@@ -816,6 +819,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** The built-in player gave up. [reason] says why, so it can be reported. */
+    fun reportPlayback(post: Post, reason: String, status: Int) {
+        report(
+            ErrorInfo("Can’t play that video here", "Download it to watch · $reason"),
+            debugText("Playing the video", post.link, reason, status),
+        )
+    }
+
     /** The same report for a download that worked, so "it saved, but not how I set it" can be diagnosed. */
     private fun successDebugText(post: Post, spec: DownloadSpec, saved: SavedFile): String? {
         if (!debugInfo) return null
@@ -962,6 +973,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val job = viewModelScope.launch {
             val (target, note) = resolveSaveTarget(saveTo)
             var saved = 0
+            val done = HashSet<Int>()
             var folder = ""
             var lastReason: String? = null
             var lastStatus = 0
@@ -985,6 +997,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     folder = saveOne(entryPost, spec, row, 1, 1, false, target, reportFailure = false).orEmpty()
                     finishRow(row, ToastPhase.Ok, savedText("Saved to", folder, null))
                     saved++
+                    done.add(index)
                 } catch (e: ApiException) {
                     lastReason = e.message
                     lastStatus = e.status
@@ -1010,7 +1023,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     "Saved $saved of ${chosen.size} · $skipped failed"
                 }
-                finishToast(toast, ToastPhase.Ok, text)
+                finishToast(toast, if (skipped == 0) ToastPhase.Ok else ToastPhase.Bad, text)
+                if (skipped > 0) {
+                    val left = chosen.filterIndexed { index, _ -> index !in done }
+                    offerRetry(toast) { downloadPlaylist(list, left, audioOnly) }
+                }
                 delay(1800)
                 if (downloads[key] is DlState.Done) downloads.remove(key)
             } else {
@@ -1123,6 +1140,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ): String? {
         var jobId: String? = null
         val meter = SpeedMeter()
+        // Changed settings ask for a different file, so they are part of the key.
+        val request = spec.url + "\n" + prefs.settingsJson.orEmpty()
         return try {
             val saved = api.download(
                 spec,
@@ -1145,6 +1164,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     val line = progressLine(position, total, progress, meter)
                     updateToast(toast) { it.withProgress(overall, line) }
                 },
+                earlierJob = keptJobs.remove(request),
             )
             jobId?.let { prefs.removePendingJob(it) }
             val folder = saved.label
@@ -1157,6 +1177,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             folder
         } catch (e: ApiException) {
             jobId?.let { prefs.removePendingJob(it) }
+            e.keptJob?.let { keptJobs[request] = it }
             if (track) downloads.remove(spec.url)
             if (!reportFailure) throw e
             val info = if (e.offline) {

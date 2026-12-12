@@ -24,7 +24,13 @@ import java.net.URL
 import java.net.URLEncoder
 import java.net.UnknownHostException
 
-class ApiException(message: String, val offline: Boolean = false, val status: Int = 0) : Exception(message)
+class ApiException(
+    message: String,
+    val offline: Boolean = false,
+    val status: Int = 0,
+    /** A job whose finished file the server still has, because only saving it on the phone failed. */
+    val keptJob: String? = null,
+) : Exception(message)
 
 /** A finished download: where it went, how big it is, and which kind (video, image or audio). */
 class SavedFile(val label: String, val bytes: Long, val kind: Int, val uri: String? = null, val mime: String = "", val name: String = "")
@@ -234,6 +240,7 @@ class Api(private val context: Context, private val prefs: Prefs) {
      * Downloads [spec] in two steps: the server works on it as a background job (fetching, joining,
      * converting) while this polls for progress, then the finished file is copied into [saveTo].
      * [onJob] is called as soon as the job exists, so the caller can remember it.
+     * [earlierJob] is a finished file left over from a save that failed; it is copied instead of starting again.
      */
     suspend fun download(
         spec: DownloadSpec,
@@ -241,8 +248,9 @@ class Api(private val context: Context, private val prefs: Prefs) {
         onJob: (String) -> Unit,
         onFileName: (String) -> Unit,
         onProgress: (DlProgress) -> Unit,
+        earlierJob: String? = null,
     ): SavedFile = withContext(Dispatchers.IO) {
-        val id = guard { startJob(spec) }
+        val id = earlierJob?.takeIf { isReady(it) } ?: guard { startJob(spec) }
         onJob(id)
         collect(id, spec.name, saveTo, onFileName, onProgress)
     }
@@ -264,8 +272,10 @@ class Api(private val context: Context, private val prefs: Prefs) {
         onProgress: (DlProgress) -> Unit,
     ): SavedFile {
         val coroutine = currentCoroutineContext()
+        var finished = false
         try {
             val ready = awaitJob(id, onProgress)
+            finished = true
             val saved = guard {
                 transferJobFile(id, ready, saveTo, fallbackName, onFileName, onProgress) { coroutine.ensureActive() }
             }
@@ -274,11 +284,18 @@ class Api(private val context: Context, private val prefs: Prefs) {
         } catch (e: CancellationException) {
             // The app was closed mid-download. The job stays on the server and the app finishes it next time.
             throw e
+        } catch (e: ApiException) {
+            // The file is ready but couldn't be saved (no space, folder gone, connection lost): keep it for Retry.
+            if (finished && e.status != 404) throw ApiException(e.message.orEmpty(), e.offline, e.status, keptJob = id)
+            deleteJobQuietly(id)
+            throw e
         } catch (e: Exception) {
             deleteJobQuietly(id)
             throw e
         }
     }
+
+    private fun isReady(id: String): Boolean = runCatching { jobInfo(id).state == "ready" }.getOrDefault(false)
 
     private fun startJob(spec: DownloadSpec): String {
         val json = requestJson("/api/jobs", "POST", JSONObject().put("path", spec.url).put("name", spec.name))

@@ -100,6 +100,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -249,7 +250,7 @@ private fun VideoStage(
     fallback: String?,
     poster: String?,
     onRatio: (Float) -> Unit,
-    onFail: () -> Unit,
+    onFail: (reason: String, status: Int) -> Unit,
     /** Drawn over the poster until playback starts (duration and size chips). */
     overlay: @Composable BoxScope.() -> Unit = {},
 ) {
@@ -269,7 +270,7 @@ private fun VideoStage(
 
     val player = remember(url, audio) {
         ExoPlayer.Builder(context).build().apply {
-            if (audio != null && !usingFallback) {
+            if (audio != null) {
                 // The picture and the sound come as two streams; play them together, no conversion.
                 val factory = ProgressiveMediaSource.Factory(DefaultHttpDataSource.Factory())
                 setMediaSource(
@@ -281,7 +282,8 @@ private fun VideoStage(
             } else {
                 setMediaItem(androidx.media3.common.MediaItem.fromUri(url))
             }
-            playWhenReady = false
+            // Already tapped: a switch to the fallback stream carries on playing.
+            playWhenReady = started
             prepare()
         }
     }
@@ -299,7 +301,9 @@ private fun VideoStage(
                     usingFallback = true
                 } else {
                     started = false
-                    onFail()
+                    val status = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
+                    val name = error.errorCodeName.removePrefix("ERROR_CODE_").replace('_', ' ').lowercase()
+                    onFail(if (status != 0) "HTTP $status" else name, status)
                 }
             }
         }
@@ -429,14 +433,7 @@ fun MediaCard(
                     fallback = vm.absolute(media.playAlt),
                     poster = preview,
                     onRatio = report,
-                    onFail = {
-                        vm.report(
-                            ErrorInfo(
-                                "Can’t play that video here",
-                                "Use Download to save it, then open it from your gallery.",
-                            ),
-                        )
-                    },
+                    onFail = { reason, status -> vm.reportPlayback(post, reason, status) },
                     overlay = {
                         val width = if (reported && media.height > 0) ((media.height * ratio).roundToInt() / 2) * 2 else 0
                         MediaChips(media.duration, if (width > 0) "$width × ${media.height}" else null)

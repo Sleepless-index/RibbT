@@ -103,7 +103,6 @@ class Prefs(context: Context) {
             .filter { it.id.isNotBlank() && it.started >= cutoff }
     }
 
-    @Synchronized
     // Files saved on this phone, by the link they came from, so History can open or share them later.
     private fun readSaved(): MutableList<Pair<String, List<SavedRef>>> {
         val raw = sp.getString("savedFiles", null) ?: return mutableListOf()
@@ -147,6 +146,7 @@ class Prefs(context: Context) {
 
     fun removeSavedFiles(link: String) = writeSaved(readSaved().filter { it.first != link })
 
+    @Synchronized
     fun addPendingJob(job: PendingJob) = savePending(pendingJobs().filter { it.id != job.id } + job)
 
     @Synchronized
