@@ -2,6 +2,8 @@ import logging
 import os
 import re
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -174,7 +176,11 @@ def resolve_media(url):
     return final_url, cache.get(hostname(final_url)) or header_sets(final_url, {})[0]
 
 
-DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+DOWNLOAD_CHUNK_BYTES = 4 * 1024 * 1024
+DOWNLOAD_CONNECTIONS = 4
+PIECE_ATTEMPTS = 3
+RETRY_DELAY_SECONDS = 1.0
+FINAL_STATUSES = (400, 401, 403, 404, 410)
 _RANGE_TOTAL = re.compile(r"bytes\s+\d+-\d+/(\d+|\*)")
 
 
@@ -185,6 +191,141 @@ def _content_length(response):
         return None
 
 
+class _Stopped(Exception):
+    """Another piece of the same file failed, so this one gives up."""
+
+
+class _Transfer:
+    """One file being saved: what every connection working on it shares."""
+
+    def __init__(self, url, path):
+        self.url = url
+        self.path = path
+        self.cache = {}
+        self.total = None
+        self.done = 0
+        self.stop = threading.Event()
+        self._lock = threading.Lock()
+        # Looked up here because the helper threads can't see which job this is.
+        self._job = progress.current()
+
+    def advance(self, count):
+        with self._lock:
+            self.done += count
+            done = self.done
+        if self._job is not None:
+            self._job.report(self.path, done, self.total)
+
+    def fetch(self, start):
+        """Fetch the piece beginning at ``start``, picking up where it broke off if the connection drops.
+
+        Returns (bytes written, True when that was the whole file because the server ignores ranges).
+        A refusal such as 404 is final; anything else gets a few tries.
+        """
+        end = start + DOWNLOAD_CHUNK_BYTES - 1
+        got = 0
+        failures = 0
+        with open(self.path, "r+b") as out:
+            while True:
+                if self.stop.is_set():
+                    raise _Stopped()
+                before = got
+                problem = MediaError("Could not download the media. Try again.", 502)
+                response = None
+                try:
+                    response = open_media(self.url, {"Range": f"bytes={start + got}-{end}"}, self.cache, timeout=40)
+                    if response is None:
+                        raise blocked_media_url()
+                    status = response.status_code
+                    if status == 416:
+                        return got, False
+                    if status == 200 and start == 0:
+                        self.advance(-got)
+                        return self._whole(response, out), True
+                    if status == 206:
+                        match = _RANGE_TOTAL.match(response.headers.get("Content-Range", ""))
+                        if match and match.group(1) != "*":
+                            total = int(match.group(1))
+                            if self.total is None:
+                                storage.require_space(total - start - got)
+                            self.total = total
+                        out.seek(start + got)
+                        for block in response.iter_content(64 * 1024):
+                            if self.stop.is_set():
+                                raise _Stopped()
+                            out.write(block)
+                            got += len(block)
+                            self.advance(len(block))
+                        wanted = None if self.total is None else min(end + 1, self.total) - start
+                        if wanted is None or got >= wanted:
+                            return got, False
+                        problem = MediaError("The download was interrupted before it finished. Try again.", 502)
+                    else:
+                        problem = MediaError(f"The media server refused the download (HTTP {status}).", 502)
+                        if status in FINAL_STATUSES:
+                            raise problem
+                except requests.RequestException as exc:
+                    problem = MediaError(f"The download was interrupted ({exc.__class__.__name__}). Try again.", 502)
+                except MediaError as exc:
+                    if exc.status != 502 or response is not None:
+                        raise
+                    problem = exc
+                finally:
+                    if response is not None:
+                        response.close()
+                # A try that moved the file along doesn't count against the limit.
+                failures = 0 if got > before else failures + 1
+                if failures >= PIECE_ATTEMPTS:
+                    raise problem
+                time.sleep(RETRY_DELAY_SECONDS * failures)
+
+    def _whole(self, response, out):
+        """The server ignores ranges: take the whole body in one go."""
+        self.total = _content_length(response)
+        if self.total:
+            storage.require_space(self.total)
+        out.seek(0)
+        out.truncate()
+        with self._lock:
+            self.done = 0
+        written = 0
+        for block in response.iter_content(64 * 1024):
+            out.write(block)
+            written += len(block)
+            self.advance(len(block))
+        return written
+
+    def fetch_rest(self, starts):
+        """Fetch the remaining pieces over several connections; many sites limit the speed of each one."""
+        pending = set(starts)
+
+        def one(start):
+            self.fetch(start)
+            pending.discard(start)
+
+        with ThreadPoolExecutor(DOWNLOAD_CONNECTIONS) as pool:
+            futures = [pool.submit(one, start) for start in starts]
+            try:
+                for future in as_completed(futures):
+                    future.result()
+            except MediaError as exc:
+                log.info("parallel download failed, finishing one piece at a time: %s", exc.message)
+            finally:
+                self.stop.set()
+                for future in futures:
+                    future.cancel()
+        self.stop.clear()
+        # A server that turns down extra connections still gets the file, just more slowly.
+        for start in sorted(pending):
+            with self._lock:
+                self.done = min(self.done, self.total - self._missing(pending))
+            self.fetch(start)
+            pending.discard(start)
+
+    def _missing(self, pending):
+        return sum(min(DOWNLOAD_CHUNK_BYTES, self.total - start) for start in pending)
+
+
 def download_to_file(url, path):
     """Save a media URL to ``path`` the way a browser would: in ranged pieces.
 
@@ -192,71 +333,18 @@ def download_to_file(url, path):
     requests, throttling, header quirks), so the server fetches the bytes with the same code that
     already serves previews and ffmpeg only ever reads local files. Returns the size in bytes.
     """
-    cache = {}
-    start = 0
-    total = None
-    space_checked = False
-    with open(path, "wb") as out:
-        while total is None or start < total:
-            end = start + DOWNLOAD_CHUNK_BYTES - 1
-            response = None
-            for attempt in range(3):
-                try:
-                    response = open_media(url, {"Range": f"bytes={start}-{end}"}, cache, timeout=40)
-                    if response is None:
-                        raise blocked_media_url()
-                    if response.status_code in (200, 206):
-                        break
-                    status = response.status_code
-                    response.close()
-                    if status == 416:
-                        out.flush()
-                        return os.path.getsize(path)
-                    if attempt == 2 or status in (400, 401, 403, 404, 410):
-                        raise MediaError(f"The media server refused the download (HTTP {status}).", 502)
-                    response = None
-                except MediaError:
-                    if attempt == 2:
-                        raise
-                    response = None
-            if response is None:
-                raise MediaError("Could not download the media. Try again.", 502)
-
-            try:
-                if response.status_code == 200:
-                    # The server ignores ranges: take the whole body in one go.
-                    out.seek(0)
-                    out.truncate()
-                    whole = _content_length(response)
-                    if whole:
-                        storage.require_space(whole)
-                    written = 0
-                    for block in response.iter_content(64 * 1024):
-                        out.write(block)
-                        written += len(block)
-                        progress.report(path, written, whole)
-                    out.flush()
-                    return os.path.getsize(path)
-                match = _RANGE_TOTAL.match(response.headers.get("Content-Range", ""))
-                if match and match.group(1) != "*":
-                    total = int(match.group(1))
-                if total and not space_checked:
-                    space_checked = True
-                    storage.require_space(total - start)
-                got = 0
-                for block in response.iter_content(64 * 1024):
-                    out.write(block)
-                    got += len(block)
-                    progress.report(path, start + got, total)
-            except requests.RequestException as exc:
-                raise MediaError(f"The download was interrupted ({exc.__class__.__name__}). Try again.", 502) from exc
-            finally:
-                response.close()
-            if got == 0:
-                break
-            start += got
-            if total is None and got < DOWNLOAD_CHUNK_BYTES:
-                break
+    open(path, "wb").close()
+    transfer = _Transfer(url, path)
+    got, whole = transfer.fetch(0)
+    if not whole and got:
+        if transfer.total is None:
+            # No length given: carry on in order until a piece comes back short.
+            start = got
+            while got >= DOWNLOAD_CHUNK_BYTES:
+                got, _ = transfer.fetch(start)
+                start += got
+        elif transfer.total > got:
+            transfer.fetch_rest(list(range(got, transfer.total, DOWNLOAD_CHUNK_BYTES)))
     return os.path.getsize(path)
 
 
