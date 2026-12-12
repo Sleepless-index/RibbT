@@ -7,53 +7,61 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 
 /**
  * What the home screen shows when there is no server to talk to. Starting up and being offline are
- * deliberately different pictures: starting is a small floating pill at the top with no
+ * deliberately different pictures: starting is a pop-up with no
  * buttons; offline is red, says what is wrong and what to do, and offers the way out.
  */
 @Composable
 fun ServerStatusCard(vm: AppViewModel, modifier: Modifier = Modifier) {
-    if (vm.starting) StartingCard(modifier) else OfflineCard(vm, modifier)
+    if (vm.starting) StartingPopup() else OfflineCard(vm, modifier)
 }
 
-/** A small floating pill with a spinner and "Starting RibbT". It only says the app is warming up. */
+/** A pop-up with a spinner while the app warms up. It closes by itself; tapping outside hides it sooner. */
 @Composable
-private fun StartingCard(modifier: Modifier) {
+private fun StartingPopup() {
+    var hidden by remember { mutableStateOf(false) }
+    if (hidden) return
     val palette = LocalPalette.current
-    Row(
-        modifier
-            .shadow(8.dp, CircleShape)
-            .clip(CircleShape)
-            .background(palette.card)
-            .border(1.dp, palette.line, CircleShape)
-            .height(40.dp)
-            .padding(start = 14.dp, end = 18.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        androidx.compose.material3.CircularProgressIndicator(
-            modifier = Modifier.size(18.dp),
-            color = Accent,
-            trackColor = Accent.copy(alpha = 0.25f),
-            strokeWidth = 2.5.dp,
-        )
-        T("Starting RibbT", size = 13.5.sp, weight = FontWeight.SemiBold, maxLines = 1)
+    val shape = RoundedCornerShape(24.dp)
+    Dialog(onDismissRequest = { hidden = true }) {
+        Column(
+            Modifier
+                .widthIn(min = 220.dp)
+                .clip(shape)
+                .background(palette.card)
+                .border(1.dp, palette.line, shape)
+                .padding(horizontal = 32.dp, vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            androidx.compose.material3.CircularProgressIndicator(
+                modifier = Modifier.size(40.dp),
+                color = Accent,
+                trackColor = Accent.copy(alpha = 0.25f),
+                strokeWidth = 4.dp,
+            )
+            T("Starting RibbT", modifier = Modifier.padding(top = 18.dp), size = 16.sp, weight = FontWeight.Bold)
+            T("Getting the downloader ready", modifier = Modifier.padding(top = 4.dp), size = 13.sp, color = palette.muted)
+        }
     }
 }
 

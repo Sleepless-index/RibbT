@@ -120,7 +120,7 @@ fun HomeScreen(vm: AppViewModel) {
                     OfflinePill(vm)
                     Spacer(Modifier.height(10.dp))
                 }
-                // The offline card sits above the input; "Starting RibbT" is pinned to the top of the screen instead.
+                // The offline card sits above the input; "Starting RibbT" is a pop-up instead.
                 if (vm.online == false && !vm.everOnline && !vm.starting && post == null) {
                     ServerStatusCard(vm)
                     Spacer(Modifier.height(14.dp))
@@ -145,9 +145,7 @@ fun HomeScreen(vm: AppViewModel) {
                 }
             }
         }
-        if (vm.starting && post == null) {
-            Box(Modifier.align(Alignment.TopCenter).padding(top = 16.dp)) { ServerStatusCard(vm) }
-        }
+        if (vm.starting && post == null) ServerStatusCard(vm)
     }
 }
 
