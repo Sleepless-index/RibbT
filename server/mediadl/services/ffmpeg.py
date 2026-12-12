@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import time
 import threading
+from collections import deque
 
 from ..config import FFMPEG_CONCURRENCY, FFMPEG_PREVIEW_CONCURRENCY, FFMPEG_SLOT_WAIT_SECONDS
 from ..errors import MediaError, blocked_media_url
@@ -221,8 +222,8 @@ def read_progress_seconds(path):
 
 class StderrTail:
     def __init__(self, process, limit=30):
-        self._lines = []
-        self._limit = limit
+        # The newest lines: ffmpeg says what went wrong at the end.
+        self._lines = deque(maxlen=limit)
         self._process = process
         self._thread = threading.Thread(target=self._drain, daemon=True)
         self._thread.start()
@@ -230,8 +231,7 @@ class StderrTail:
     def _drain(self):
         try:
             for line in iter(self._process.stderr.readline, b""):
-                if len(self._lines) < self._limit:
-                    self._lines.append(line)
+                self._lines.append(line)
         except (OSError, ValueError):
             pass
 
@@ -239,7 +239,7 @@ class StderrTail:
         self._thread.join(timeout=timeout)
 
     def text(self, last=8):
-        raw = b"".join(self._lines).decode("utf-8", "replace").strip()
+        raw = b"".join(list(self._lines)).decode("utf-8", "replace").strip()
         lines = [line for line in raw.splitlines() if line.strip()]
         if not lines:
             return "ffmpeg produced no diagnostic output."
